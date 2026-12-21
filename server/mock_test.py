@@ -122,6 +122,9 @@ FIXTURES = {
 RESTRICTED_ID = "1212121212121212121"
 # ...and this one with the tombstone variant of the same withholding
 TOMBSTONED_ID = "1919191919191919191"
+# a perfectly public post the syndication endpoint 401s for every token —
+# its embed cache hasn't indexed it yet; the guest GraphQL rescue must map it
+UNINDEXED_ID = "1717171717171717171"
 # a snowflake id decoding ~10 years into the future: physically impossible,
 # yet X's endpoint withholds it exactly like a sensitive post — the server
 # must answer "not found", not the login-wall message
@@ -147,6 +150,9 @@ async def mock_syndication(request):
         # the same withholding, in the tombstone shape X serves when a token
         # was sent (and in some regions) — must map to the same friendly 403
         return web.json_response({"__typename": "TweetTombstone", "tombstone": {}})
+    if tid == UNINDEXED_ID:
+        # embed-cache lag: 401 for every token on a public post
+        return web.json_response({"detail": "Unauthorized"}, status=401)
     if tid == FUTURE_ID:
         # nonexistent ids get the same withholding treatment from X
         return web.json_response({})
@@ -219,7 +225,29 @@ async def mock_graphql(request):
             # is empty, so the down-walk must not overwrite the up-walk's flags
             return web.json_response(conv_response([(focal, None)]))
         return web.json_response({"errors": [{"message": "not found"}]}, status=404)
-    if variables.get("tweetId") == "666666666666666666":  # TweetResultByRestId
+    if variables.get("tweetId") in ("666666666666666666", UNINDEXED_ID):  # TweetResultByRestId
+        if variables["tweetId"] == UNINDEXED_ID:
+            return web.json_response({"data": {"tweetResult": {"result": {
+                "__typename": "Tweet",
+                "rest_id": UNINDEXED_ID,
+                "core": {"user_results": {"result": {"legacy": {
+                    "name": "New User", "screen_name": "newuser",
+                    "profile_image_url_https": "https://pbs.twimg.com/profile_images/new_normal.jpg",
+                }}}},
+                "legacy": {
+                    "full_text": "fresh post body https://t.co/newpic",
+                    "created_at": "Mon Dec 21 04:20:39 +0000 2026",
+                    "favorite_count": 5, "reply_count": 2,
+                    "entities": {"urls": [{
+                        "url": "https://t.co/newpic", "expanded_url": "https://x.com/newuser/pic",
+                    }]},
+                    "extended_entities": {"media": [{
+                        "type": "photo", "url": "https://t.co/newpic",
+                        "media_url_https": "https://pbs.twimg.com/media/new.jpg",
+                        "sizes": {"large": {"w": 1200, "h": 600}},
+                    }]},
+                },
+            }}}})
         return web.json_response({
             "data": {"tweetResult": {"result": {
                 "__typename": "Tweet",
@@ -569,6 +597,22 @@ def run_checks():
     before = len(graphql_hits)
     get("/api/tweet?id=666666666666666666")
     check("note fetch cached", len(graphql_hits) == before)
+
+    # 11b. syndication 401s a public post (embed-cache lag) -> GraphQL rescue
+    code, _, body = get(f"/api/tweet?id={UNINDEXED_ID}")
+    data = json.loads(body)
+    t = data.get("tweet") or {}
+    check(
+        "syndication 401 rescued via guest GraphQL",
+        code == 200
+        and t.get("text") == "fresh post body https://x.com/newuser/pic"
+        and t.get("user", {}).get("screenName") == "newuser"
+        and t.get("media", [{}])[0].get("type") == "photo"
+        and t.get("media", [{}])[0].get("url") == "https://pbs.twimg.com/media/new.jpg"
+        and t.get("likes") == 5 and t.get("replies") == 2
+        and t.get("createdAt") == "Mon Dec 21 04:20:39 +0000 2026",
+        f"{code} {body[:160]}",
+    )
 
     # 12. CORS: allowlisted origins get their Origin echoed, everyone else nothing
     code, headers, _ = get("/api/tweet?id=111111111111111111", headers={"Origin": "https://twittertools.com"})

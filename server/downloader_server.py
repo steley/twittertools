@@ -621,6 +621,11 @@ async def _fetch_syndication(session: ClientSession, tweet_id: str) -> Tuple[int
     if saw_404:
         return 404, None
     if saw_auth:
+        # 401 also hits public posts the embed cache hasn't indexed yet —
+        # ask the guest GraphQL endpoint before blaming protection
+        rescued = await fetch_tweet_via_graphql(session, tweet_id)
+        if rescued:
+            return 200, rescued
         return 401, None
     return (last_status or 599), None
 
@@ -730,6 +735,72 @@ async def enrich_note_tweet(session: ClientSession, tweet_id: str, data: dict) -
     if urls:
         data.setdefault("entities", {})["urls"] = urls
     return data
+
+
+async def fetch_tweet_via_graphql(session: ClientSession, tweet_id: str) -> Optional[dict]:
+    """Guest-API rescue for posts syndication refuses.
+
+    tweet-result answers 401 not only for protected accounts but also for
+    public posts its embed cache hasn't indexed yet (seen on a hours-old post
+    that oEmbed and the guest GraphQL API both served fine). The guest
+    endpoint knows the same tweet; the caller maps it into syndication's
+    shape. None on any failure — the caller keeps its original error."""
+    global _guest_cooldown_until
+    if not GUEST_API_ENABLED or time.time() < _guest_cooldown_until:
+        return None
+    token = await get_guest_token(session)
+    if not token:
+        _guest_cooldown_until = time.time() + GRAPHQL_COOLDOWN
+        return None
+    status, result = await _query_tweet_result(session, tweet_id, token)
+    if status in (401, 403, 429) and token:  # stale or rate-limited guest token
+        token = await get_guest_token(session, force=True)
+        if token:
+            status, result = await _query_tweet_result(session, tweet_id, token)
+    if status != 200 or not result:
+        _guest_cooldown_until = time.time() + GRAPHQL_COOLDOWN
+        return None
+    return graphql_to_syndication(result)
+
+
+def graphql_to_syndication(result: dict) -> Optional[dict]:
+    """Map a TweetResultByRestId result into the syndication payload shape
+    normalize_tweet consumes. None for shapes we don't serve (e.g.
+    TweetWithVisibilityResults — genuinely login-walled)."""
+    legacy = result.get("legacy") or {}
+    if not legacy:
+        return None
+    user = (((result.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
+    note = ((result.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}
+    entities = legacy.get("entities") or {}
+    if note.get("text"):
+        # long "note" post: full body + its own URL entities
+        note_urls = (note.get("entity_set") or {}).get("urls") or []
+        if note_urls:
+            entities = dict(entities)
+            entities["urls"] = note_urls
+    d = {
+        "id_str": result.get("rest_id") or legacy.get("id_str") or "",
+        "user": {
+            "name": user.get("name", ""),
+            "screen_name": user.get("screen_name", ""),
+            "profile_image_url_https": user.get("profile_image_url_https", ""),
+        },
+        "text": note.get("text") or legacy.get("full_text") or "",
+        "created_at": legacy.get("created_at"),
+        "entities": entities,
+        "mediaDetails": (legacy.get("extended_entities") or {}).get("media") or [],
+        "favorite_count": legacy.get("favorite_count"),
+        # TweetResultByRestId reports reply_count, not conversation_count
+        "conversation_count": legacy.get("conversation_count") or legacy.get("reply_count"),
+        "in_reply_to_status_id_str": legacy.get("in_reply_to_status_id_str"),
+    }
+    quoted_result = ((result.get("quoted_status_result") or {}).get("result") or {})
+    if quoted_result.get("legacy"):
+        quoted = graphql_to_syndication(quoted_result)
+        if quoted:
+            d["quoted_tweet"] = quoted
+    return d
 
 
 # --------------------------------------------------------------------------- #
