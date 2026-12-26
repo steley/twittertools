@@ -432,9 +432,12 @@ class Stats:
         self.upstream_ms_total = 0.0
         self.upstream_calls = 0
         self.cache_hits = 0
-        # which token candidate the upstream accepted: 'computed' (per-id
-        # algorithm), 'static' (the known-good "a"), 'none' (no token). If X
-        # ever starts validating tokens, 'computed' drops to zero here first.
+        # which source the upstream accepted: 'computed' (per-id token
+        # algorithm), 'static' (the known-good "a"), 'none' (no token),
+        # 'graphql' (syndication auth-walled every token — the guest GraphQL
+        # fallback rescued it). If X ever starts validating tokens, 'computed'
+        # drops to zero here first; if 'graphql' dominates, guest syndication
+        # is being shut off and the service now lives on the fallback.
         self.token_wins: Dict[str, int] = defaultdict(int)
         self.csp: Dict[str, int] = defaultdict(int)
 
@@ -625,6 +628,7 @@ async def _fetch_syndication(session: ClientSession, tweet_id: str) -> Tuple[int
         # ask the guest GraphQL endpoint before blaming protection
         rescued = await fetch_tweet_via_graphql(session, tweet_id)
         if rescued:
+            STATS.note_token("graphql")  # not a token win — the fallback won
             return 200, rescued
         return 401, None
     return (last_status or 599), None
