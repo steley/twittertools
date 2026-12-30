@@ -4,9 +4,10 @@ TwitterTools API server — lightweight backend for twittertools.com
 ====================================================================
 
 Serves the data-hungry tools (video/image downloader, thread reader) without
-requiring a paid X API plan. It uses X's free syndication endpoint (the same
-one that powers embeds on publisher sites) to resolve public tweets, and
-proxies media downloads straight from X's CDN without touching disk.
+requiring a paid X API plan. It resolves public tweets through X's free
+syndication endpoint, falls back to the anonymous web GraphQL API when X
+blocks anonymous syndication, and falls back further to oEmbed for text-only
+posts. Media downloads are proxied straight from X's CDN without touching disk.
 
 Endpoints
 ---------
@@ -35,14 +36,16 @@ fetch_syndication() need updating.
 """
 
 import asyncio
+import html as html_lib
 import json
 import math
 import os
 import re
 import sys
 import time
-from contextlib import suppress
 from collections import OrderedDict, defaultdict, deque
+from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
@@ -54,6 +57,12 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, web
 SYNDICATION_URL = os.environ.get(
     "TT_SYNDICATION_URL", "https://cdn.syndication.twimg.com/tweet-result"
 )
+# X's public oEmbed endpoint: no media variants or engagement counts, but it
+# still serves the text of public posts when both syndication and the guest
+# GraphQL API are unavailable. Last-resort text-only fallback.
+OEMBED_URL = os.environ.get("TT_OEMBED_URL", "https://publish.twitter.com/oembed")
+# Seconds to skip syndication after X answers its blanket anonymous 403.
+SYNDICATION_BLOCK_COOLDOWN = 300.0
 # TT_MEDIA_HOSTS adds test hosts; entries are normalized to bare hostnames —
 # the allowlist matches parsed.hostname, which never carries a port
 _extra_hosts = [h.split(":")[0].strip().lower() for h in os.environ.get("TT_MEDIA_HOSTS", "").split(",") if h.strip()]
@@ -434,10 +443,11 @@ class Stats:
         self.cache_hits = 0
         # which source the upstream accepted: 'computed' (per-id token
         # algorithm), 'static' (the known-good "a"), 'none' (no token),
-        # 'graphql' (syndication auth-walled every token — the guest GraphQL
-        # fallback rescued it). If X ever starts validating tokens, 'computed'
-        # drops to zero here first; if 'graphql' dominates, guest syndication
-        # is being shut off and the service now lives on the fallback.
+        # 'graphql' (guest GraphQL rescued a syndication auth failure),
+        # 'oembed' (text-only oEmbed rescue when GraphQL was unavailable too).
+        # If X ever starts validating tokens, 'computed' drops to zero here
+        # first; if 'graphql'/'oembed' dominate, guest syndication is being
+        # shut off and the service now lives on the fallbacks.
         self.token_wins: Dict[str, int] = defaultdict(int)
         self.csp: Dict[str, int] = defaultdict(int)
 
@@ -467,6 +477,7 @@ class Stats:
                 if self.upstream_calls
                 else None,
                 "token_wins": dict(self.token_wins),
+                "syndication_blocked": _syndication_blocked_until > time.time(),
             },
             "csp_report": dict(self.csp),
             "tweet_cache": {"hits": self.cache_hits, "size": len(tweet_cache)},
@@ -482,6 +493,7 @@ STATS = Stats()
 # plain module variable holding a Task created INSIDE the loop is
 # contention-safe under asyncio's single thread and loop-safe everywhere.
 _working_token: Optional[str] = None  # remember which candidate algorithm works
+_syndication_blocked_until = 0.0      # cooldown after a blanket anonymous 403
 _guest_activation: Optional["asyncio.Task"] = None
 
 
@@ -547,7 +559,7 @@ def syndication_error_response(status: int, tweet_id: Optional[str] = None) -> w
         return json_error(403, "This post is not available for embedding (likely protected).")
     if status == 429:
         return json_error(429, "X is rate-limiting us right now — please retry in a minute.")
-    return json_error(503, "X's embed endpoint didn't respond properly — please try again in a moment.")
+    return json_error(503, "X isn't serving public posts to anonymous visitors right now — please try again in a moment.")
 
 
 # --------------------------------------------------------------------------- #
@@ -555,6 +567,7 @@ def syndication_error_response(status: int, tweet_id: Optional[str] = None) -> w
 # --------------------------------------------------------------------------- #
 
 async def _try_syndication(session: ClientSession, tweet_id: str, token: Optional[str]) -> Tuple[int, Optional[dict]]:
+    global _syndication_blocked_until
     params = {"id": tweet_id, "lang": "en"}
     if token is not None:
         params["token"] = token
@@ -562,6 +575,18 @@ async def _try_syndication(session: ClientSession, tweet_id: str, token: Optiona
         async with session.get(
             SYNDICATION_URL, params=params, timeout=SYNDICATION_TIMEOUT
         ) as resp:
+            if resp.status == 403:
+                # X's blanket anonymous shutoff answers 403 {"error":"Forbidden."}
+                # regardless of token or post. That is an endpoint-level block,
+                # not a per-token auth failure: remember it and stop spending
+                # token attempts on every request.
+                try:
+                    body = await resp.json(content_type=None)
+                except (ClientError, ValueError):
+                    body = None
+                if isinstance(body, dict) and body.get("error") == "Forbidden.":
+                    _syndication_blocked_until = time.time() + SYNDICATION_BLOCK_COOLDOWN
+                return 403, None
             if resp.status != 200:
                 return resp.status, None
             data = await resp.json(content_type=None)
@@ -590,22 +615,28 @@ async def fetch_syndication(session: ClientSession, tweet_id: str) -> Tuple[int,
 
 
 async def _fetch_syndication(session: ClientSession, tweet_id: str) -> Tuple[int, Optional[dict]]:
-    """Fetch one tweet from the syndication endpoint, trying token algorithms."""
+    """Fetch one tweet: syndication first, then guest GraphQL, then oEmbed."""
     global _working_token
 
-    tokens: List[Optional[str]] = list(candidate_tokens(tweet_id))
-    if not tokens:
+    blocked = time.time() < _syndication_blocked_until
+    tokens: List[Optional[str]] = [] if blocked else list(candidate_tokens(tweet_id))
+    if not tokens and not blocked:
         tokens = ["a"]
-    tokens.append(None)  # last resort: no token parameter at all
+    if not blocked:
+        tokens.append(None)  # last resort: no token parameter at all
 
     preferred = _working_token  # plain str read — assignment is atomic here
     order = tokens if preferred is None else [preferred] + [t for t in tokens if t != preferred]
 
-    saw_404 = saw_auth = False
-    last_status = 0
+    saw_404 = False
+    saw_auth = saw_blocked = blocked
+    last_status = 403 if blocked else 0
     for token in order:
+        before = _syndication_blocked_until
         status, data = await _try_syndication(session, tweet_id, token)
         last_status = status
+        if _syndication_blocked_until != before:
+            saw_blocked = True
         if data:  # non-empty tweet payload
             _working_token = token
             STATS.note_token("none" if token is None else "static" if token == "a" else "computed")
@@ -618,19 +649,35 @@ async def _fetch_syndication(session: ClientSession, tweet_id: str) -> Tuple[int
             saw_404 = True
         elif status in (401, 403):
             saw_auth = True
+        if saw_blocked:
+            break
 
     # A 404 on any attempt means the tweet itself doesn't exist (a valid token
     # attempt reached the tweet lookup); auth errors alone mean it's protected.
     if saw_404:
         return 404, None
     if saw_auth:
-        # 401 also hits public posts the embed cache hasn't indexed yet —
-        # ask the guest GraphQL endpoint before blaming protection
+        # 401/403 also hit public posts the embed cache hasn't indexed yet, and
+        # X's blanket 403 now blocks anonymous syndication wholesale — ask the
+        # guest GraphQL endpoint before blaming protection.
         rescued = await fetch_tweet_via_graphql(session, tweet_id)
         if rescued:
-            STATS.note_token("graphql")  # not a token win — the fallback won
+            STATS.note_token("graphql")
             return 200, rescued
-        return 401, None
+        # Guest GraphQL can be blocked by IP class even when activate.json
+        # works. oEmbed still serves the text of public posts with no guest
+        # token; it has no media variants, so it's strictly the last resort.
+        ostatus, odata = await fetch_oembed(session, tweet_id)
+        if odata:
+            STATS.note_token("oembed")
+            return 200, odata
+        if ostatus == 404:
+            return 404, None
+        if ostatus in (401, 403):
+            return 403, None
+        # A blanket syndication shutoff with no working fallback is an upstream
+        # outage, not evidence that the post itself is protected.
+        return (503, None) if saw_blocked else (401, None)
     return (last_status or 599), None
 
 
@@ -805,6 +852,71 @@ def graphql_to_syndication(result: dict) -> Optional[dict]:
         if quoted:
             d["quoted_tweet"] = quoted
     return d
+
+
+# --------------------------------------------------------------------------- #
+# oEmbed text-only fallback                                                   #
+# --------------------------------------------------------------------------- #
+
+def _oembed_text(block: str) -> str:
+    """Extract the post text from oEmbed's <blockquote><p>…</p> HTML."""
+    m = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+    if not m:
+        return ""
+    text = html_lib.unescape(re.sub(r"<[^>]+>", "", m.group(1)))
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
+def _oembed_date(block: str) -> Optional[str]:
+    """Convert oEmbed's 'December 12, 2026' into X's created_at format so
+    frontends that slice(0, 10) or parse it keep working."""
+    m = re.search(r">([A-Z][a-z]+ \d{1,2}, \d{4})</a>", block)
+    if not m:
+        return None
+    try:
+        dt = datetime.strptime(m.group(1), "%B %d, %Y")
+    except ValueError:
+        return None
+    return dt.strftime("%a %b %d 00:00:00 +0000 %Y")
+
+
+async def fetch_oembed(session: ClientSession, tweet_id: str) -> Tuple[int, Optional[dict]]:
+    """Last-resort text fallback from X's public oEmbed endpoint.
+
+    Returns (status, syndication-shaped payload or None). oEmbed carries text,
+    author and date but no media variants or engagement counts, so it is only
+    called when both syndication and guest GraphQL have failed."""
+    try:
+        async with session.get(
+            OEMBED_URL,
+            params={"url": f"https://x.com/i/status/{tweet_id}", "omit_script": "1"},
+            timeout=SYNDICATION_TIMEOUT,
+        ) as resp:
+            if resp.status != 200:
+                return resp.status, None
+            data = await resp.json(content_type=None)
+    except (ClientError, asyncio.TimeoutError):
+        return 599, None
+    if not isinstance(data, dict):
+        return 599, None
+    block = data.get("html") or ""
+    text = _oembed_text(block)
+    if not text:
+        return 599, None
+    author_url = data.get("author_url") or ""
+    screen = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/?$", author_url)
+    return 200, {
+        "id_str": tweet_id,
+        "text": text,
+        "user": {
+            "name": data.get("author_name") or "",
+            "screen_name": screen.group(1) if screen else "",
+            "profile_image_url_https": "",
+        },
+        "created_at": _oembed_date(block),
+        "entities": {},
+        "mediaDetails": [],
+    }
 
 
 # --------------------------------------------------------------------------- #

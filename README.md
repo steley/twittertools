@@ -78,8 +78,9 @@ Astro + TypeScript + Tailwind CSS (a scoped service worker powers the installabl
 
 Backend:
 Python 3.8+ (3.11+ recommended) + aiohttp. Public posts are resolved through X's
-free syndication endpoint (the same one that powers embeds on publisher sites) —
-no developer account, no OAuth, no per-read billing.
+free syndication endpoint (the same one that powers embeds on publisher sites),
+with the anonymous web GraphQL API as a full-data fallback and oEmbed as a
+text-only last resort — no developer account, no OAuth, no per-read billing.
 
 Tests:
 vitest (frontend units) + Playwright (page smoke tests) + an offline mock suite
@@ -150,11 +151,14 @@ npm run dev                                  # site on :4321, API auto-wired to 
 cd server && .venv/bin/python mock_test.py   # offline integration suite (no network)
 ```
 
-**Honest limitation:** the syndication endpoint is undocumented and has no SLA. If X
-changes it, only the fetch layer in
+**Honest limitation:** the free endpoints are undocumented and have no SLA. X has
+shut off anonymous syndication on some networks; when that happens the service
+uses the guest GraphQL API, and oEmbed as a text-only last resort (no media
+variants or engagement counts). `GET /api/healthz` shows `token_wins` — which
+source actually served requests — and whether syndication is currently blocked.
+If X changes an endpoint, only the fetch layer in
 [`server/downloader_server.py`](https://github.com/steley/twittertools/blob/main/server/downloader_server.py)
-(`fetch_syndication()` / `candidate_tokens()`) needs updating — `GET /api/healthz`
-shows the upstream status distribution.
+(`fetch_syndication()` / `candidate_tokens()` / `fetch_oembed()`) needs updating.
 
 ## License
 

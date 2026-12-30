@@ -125,6 +125,11 @@ TOMBSTONED_ID = "1919191919191919191"
 # a perfectly public post the syndication endpoint 401s for every token —
 # its embed cache hasn't indexed it yet; the guest GraphQL rescue must map it
 UNINDEXED_ID = "1717171717171717171"
+# X's blanket anonymous syndication shutoff: 403 {"error":"Forbidden."} for every
+# token; only the fallbacks can serve these posts
+BLOCKED_ID = "1818181818181818181"      # guest GraphQL rescues it
+OEMBED_ONLY_ID = "1616161616161616161"  # GraphQL down too -> oEmbed text rescue
+UNAVAILABLE_ID = "1313131313131313131"  # all three down -> honest 503
 # a snowflake id decoding ~10 years into the future: physically impossible,
 # yet X's endpoint withholds it exactly like a sensitive post — the server
 # must answer "not found", not the login-wall message
@@ -156,6 +161,8 @@ async def mock_syndication(request):
     if tid == FUTURE_ID:
         # nonexistent ids get the same withholding treatment from X
         return web.json_response({})
+    if tid in (BLOCKED_ID, OEMBED_ONLY_ID, UNAVAILABLE_ID):
+        return web.json_response({"error": "Forbidden."}, status=403)
     data = FIXTURES.get(tid)
     if data is None:
         return web.json_response({"detail": "No status found"}, status=404)
@@ -225,7 +232,23 @@ async def mock_graphql(request):
             # is empty, so the down-walk must not overwrite the up-walk's flags
             return web.json_response(conv_response([(focal, None)]))
         return web.json_response({"errors": [{"message": "not found"}]}, status=404)
-    if variables.get("tweetId") in ("666666666666666666", UNINDEXED_ID):  # TweetResultByRestId
+    if variables.get("tweetId") in ("666666666666666666", UNINDEXED_ID, BLOCKED_ID, OEMBED_ONLY_ID):  # TweetResultByRestId
+        if variables["tweetId"] == OEMBED_ONLY_ID:
+            return web.json_response({"errors": [{"message": "boom"}]}, status=500)
+        if variables["tweetId"] == BLOCKED_ID:
+            return web.json_response({"data": {"tweetResult": {"result": {
+                "__typename": "Tweet",
+                "rest_id": BLOCKED_ID,
+                "core": {"user_results": {"result": {"legacy": {
+                    "name": "Blocked Author", "screen_name": "blockeduser",
+                    "profile_image_url_https": "https://pbs.twimg.com/profile_images/blocked_normal.jpg",
+                }}}},
+                "legacy": {
+                    "full_text": "rescued post body",
+                    "created_at": "Mon Dec 21 04:20:39 +0000 2026",
+                    "favorite_count": 7, "reply_count": 3, "entities": {},
+                },
+            }}}})
         if variables["tweetId"] == UNINDEXED_ID:
             return web.json_response({"data": {"tweetResult": {"result": {
                 "__typename": "Tweet",
@@ -278,11 +301,32 @@ async def mock_media(request):
     return web.Response(body=payload, content_type="video/mp4")
 
 
+async def mock_oembed(request):
+    tid = request.query.get("url", "").rsplit("/", 1)[-1]
+    if tid == OEMBED_ONLY_ID:
+        return web.json_response({
+            "url": f"https://x.com/mockuser/status/{tid}",
+            "author_name": "Mock User",
+            "author_url": "https://x.com/mockuser",
+            "html": (
+                '<blockquote class="twitter-tweet"><p lang="en" dir="ltr">'
+                'oembed rescued text <a href="https://t.co/pic">pic.twitter.com/pic</a>'
+                '</p>&mdash; Mock User (@mockuser) '
+                f'<a href="https://x.com/mockuser/status/{tid}">December 12, 2026</a></blockquote>'
+            ),
+            "type": "rich",
+        })
+    if tid == UNAVAILABLE_ID:
+        return web.json_response({"error": "down"}, status=503)
+    return web.json_response({"error": "Not Found"}, status=404)
+
+
 async def _start_mocks():
     app1 = web.Application()
     app1.router.add_get("/tweet-result", mock_syndication)
     app1.router.add_post("/activate", mock_activate)
     app1.router.add_get("/graphql/{tail:.*}", mock_graphql)
+    app1.router.add_get("/oembed", mock_oembed)
     runner1 = web.AppRunner(app1)
     await runner1.setup()
     await web.TCPSite(runner1, "127.0.0.1", 8898).start()
@@ -316,6 +360,7 @@ def run_downloader():
         # point the note-tweet fallback at the local fake guest API
         TT_GUEST_ACTIVATE_URL="http://127.0.0.1:8898/activate",
         TT_GRAPHQL_BASE="http://127.0.0.1:8898/graphql",
+        TT_OEMBED_URL="http://127.0.0.1:8898/oembed",
         # exercise the conversation down-walk (default-off in production)
         TT_THREAD_DOWNWALK="1",
         # generous thread budgets for the suite itself; the tight defaults are
@@ -700,8 +745,51 @@ def run_checks():
         str(body[:150]),
     )
 
+    # 18b. X's blanket anonymous 403 shuts off syndication -> guest GraphQL
+    # rescue, and healthz reports the block + which source actually won.
+    code, _, body = get(f"/api/tweet?id={BLOCKED_ID}")
+    data = json.loads(body)
+    check(
+        "blanket 403 rescued via guest GraphQL",
+        code == 200 and data.get("tweet", {}).get("text") == "rescued post body"
+        and data.get("tweet", {}).get("user", {}).get("screenName") == "blockeduser"
+        and data.get("tweet", {}).get("likes") == 7,
+        f"{code} {body[:160]}",
+    )
+    code, _, body = get("/api/healthz")
+    health = json.loads(body)
+    check(
+        "healthz shows syndication block and fallback wins",
+        health.get("upstream_syndication", {}).get("syndication_blocked") is True
+        and health.get("upstream_syndication", {}).get("token_wins", {}).get("graphql", 0) >= 1,
+        str(health.get("upstream_syndication")),
+    )
+
+    # 18c. syndication blocked AND guest GraphQL down -> oEmbed text-only rescue.
+    # This 500 trips the guest-API breaker, so all later tests skip GraphQL.
+    code, _, body = get(f"/api/tweet?id={OEMBED_ONLY_ID}")
+    data = json.loads(body)
+    check(
+        "blanket 403 + GraphQL down -> oEmbed text rescue",
+        code == 200
+        and data.get("tweet", {}).get("text", "").startswith("oembed rescued text")
+        and data.get("tweet", {}).get("user", {}).get("screenName") == "mockuser"
+        and data.get("tweet", {}).get("createdAt", "").startswith("Sat Dec 12")
+        and data.get("tweet", {}).get("media") == []
+        and data.get("tweet", {}).get("likes") is None,
+        f"{code} {body[:200]}",
+    )
+
+    # 18d. all anonymous sources down -> honest upstream error, not "protected"
+    code, _, body = get(f"/api/tweet?id={UNAVAILABLE_ID}")
+    check(
+        "all fallbacks down -> 503 not false protected",
+        code == 503 and b"anonymous visitors" in body and b"likely protected" not in body,
+        f"{code} {body[:200]}",
+    )
+
     # 19. conversation endpoint down -> prefix kept, partial flagged because the
-    # root has replies. Must run last: the 500 trips the guest-API breaker.
+    # root has replies. Must run last: the guest-API breaker is already tripped.
     code, _, body = get("/api/thread?url=555555555555555555")
     data = json.loads(body)
     check(
@@ -726,6 +814,13 @@ def run_checks():
         "healthz cache counters",
         isinstance(data.get("tweet_cache", {}).get("size"), int) and data["tweet_cache"]["hits"] >= 0,
         str(data.get("tweet_cache")),
+    )
+    check(
+        "healthz fallback wins",
+        upstream.get("token_wins", {}).get("graphql", 0) >= 1
+        and upstream.get("token_wins", {}).get("oembed", 0) >= 1
+        and upstream.get("syndication_blocked") is True,
+        str(upstream),
     )
 
     print()
